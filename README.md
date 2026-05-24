@@ -25,3 +25,15 @@ SmartSpeed AI is a Manifest V3 Chrome extension that adds a floating speed contr
 - Some DRM-heavy or cross-origin video players may block audio analysis. Manual speed controls still work when the browser allows playback-rate changes.
 - Chrome may require a direct user interaction before audio analysis starts on a page.
 - The extension stores only preferences and aggregate time-saved analytics by hostname.
+
+## Future Improvements
+
+AI scene detection
+Subtitle synchronization
+Cloud sync
+Advanced analytics
+Firefox support
+
+## License
+
+This project is licensed under the MIT License.
