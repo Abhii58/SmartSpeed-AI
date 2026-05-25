@@ -18,12 +18,19 @@
   const MIN_VIDEO_HEIGHT = 90;
   const PREVIEW_AREA_LIMIT = 320 * 180;
   const MUTED_PREVIEW_AREA_LIMIT = 480 * 270;
+  const DEFAULT_SPEED = 1;
+  const AI_RESET_GRACE_MS = 700;
   const managedVideos = new Map();
 
   let settings = { ...DEFAULTS };
   let host = location.hostname;
   let lastFocusedController = null;
   let videoObserver = null;
+  let activeVideoSpeed = DEFAULT_SPEED;
+  let defaultSpeed = DEFAULT_SPEED;
+  let currentVideoId = "";
+  let lastUrl = location.href;
+  let navigationRefreshTimer = 0;
 
   init();
 
@@ -34,6 +41,7 @@
     scanVideos();
     observeDynamicVideos();
     bindViewportChanges();
+    bindNavigationChanges();
     bindKeyboardShortcuts();
     bindStorageChanges();
   }
@@ -57,6 +65,17 @@
     }
   }
 
+  function sendRuntimeMessage(message) {
+    try {
+      if (!chrome?.runtime?.id) return;
+      chrome.runtime.sendMessage(message, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch {
+      // The extension context can disappear during navigation or reload.
+    }
+  }
+
   function siteConfig() {
     return settings.siteSettings?.[host] || {};
   }
@@ -68,6 +87,18 @@
 
   function preferredSpeed() {
     return Number(siteConfig().preferredSpeed || settings.preferredSpeed || 1);
+  }
+
+  function clampSpeed(speed) {
+    const value = Number(speed);
+    if (!Number.isFinite(value)) return DEFAULT_SPEED;
+    return Math.min(16, Math.max(0.25, value));
+  }
+
+  function configuredDefaultSpeed() {
+    const site = siteConfig();
+    if (site.applyPreferredSpeed === true) return preferredSpeed();
+    return DEFAULT_SPEED;
   }
 
   function isAiEnabled() {
@@ -96,11 +127,14 @@
         return;
       }
 
+      ensureFreshVideoState(candidate, "active-video-check");
+
       if (this.activeVideo === candidate && this.activeController) {
         this.activeController.placeNearVideo();
         return;
       }
 
+      prepareActiveVideo(candidate);
       this.activeVideo = candidate;
 
       if (this.activeController) {
@@ -110,7 +144,7 @@
         this.activeController.mount();
       }
 
-      this.activeController.applySpeed(preferredSpeed(), false);
+      this.activeController.resetForVideo(activeVideoSpeed);
       this.activeController.setAi(isAiEnabled());
       lastFocusedController = this.activeController;
     },
@@ -184,28 +218,94 @@
     document.addEventListener("visibilitychange", scheduleRefresh, { passive: true });
   }
 
+  function bindNavigationChanges() {
+    const scheduleNavigationRefresh = () => {
+      if (navigationRefreshTimer) return;
+      navigationRefreshTimer = window.setTimeout(() => {
+        navigationRefreshTimer = 0;
+        handleNavigationChange();
+      }, 0);
+    };
+
+    const wrapHistoryMethod = (methodName) => {
+      const original = history[methodName];
+      history[methodName] = function wrappedHistoryMethod(...args) {
+        const result = original.apply(this, args);
+        scheduleNavigationRefresh();
+        return result;
+      };
+    };
+
+    wrapHistoryMethod("pushState");
+    wrapHistoryMethod("replaceState");
+    window.addEventListener("popstate", scheduleNavigationRefresh, { passive: true });
+    window.addEventListener("hashchange", scheduleNavigationRefresh, { passive: true });
+    document.addEventListener("yt-navigate-finish", scheduleNavigationRefresh, { passive: true });
+    document.addEventListener("yt-page-data-updated", scheduleNavigationRefresh, { passive: true });
+  }
+
+  function handleNavigationChange() {
+    if (location.href === lastUrl) return;
+    lastUrl = location.href;
+    currentVideoId = "";
+    activeVideoSpeed = configuredDefaultSpeed();
+    defaultSpeed = activeVideoSpeed;
+
+    for (const [video, managed] of managedVideos.entries()) {
+      managed.videoId = videoIdentity(video);
+      managed.src = videoSource(video);
+      resetVideoSpeed(video, "navigation");
+    }
+
+    scanVideos();
+    refreshActiveVideo();
+  }
+
   function attachVideo(video) {
     if (!(video instanceof HTMLVideoElement) || managedVideos.has(video)) return;
+
+    resetVideoSpeed(video, "new-video");
 
     const onPlay = () => refreshActiveVideo(video);
     const onPlaying = () => refreshActiveVideo(video);
     const onPause = () => handleInactiveVideo(video);
     const onEnded = () => handleInactiveVideo(video);
     const onEmptied = () => handleInactiveVideo(video);
+    const onLoadedMetadata = () => {
+      ensureFreshVideoState(video, "loadedmetadata");
+      refreshActiveVideo(video);
+    };
+    const onDurationChange = () => ensureFreshVideoState(video, "durationchange");
+    const onRateChange = () => {
+      const managed = managedVideos.get(video);
+      if (!managed || managed.resetting || controllerManager.activeVideo !== video) return;
+      if (controllerManager.activeController?.aiEnabled) return;
+      activeVideoSpeed = clampSpeed(video.playbackRate);
+    };
 
     video.addEventListener("play", onPlay, { passive: true });
     video.addEventListener("playing", onPlaying, { passive: true });
     video.addEventListener("pause", onPause, { passive: true });
     video.addEventListener("ended", onEnded, { passive: true });
     video.addEventListener("emptied", onEmptied, { passive: true });
+    video.addEventListener("loadedmetadata", onLoadedMetadata, { passive: true });
+    video.addEventListener("durationchange", onDurationChange, { passive: true });
+    video.addEventListener("ratechange", onRateChange, { passive: true });
 
     managedVideos.set(video, {
+      videoId: videoIdentity(video),
+      src: videoSource(video),
+      resetting: false,
+      lastResetAt: performance.now(),
       destroy() {
         video.removeEventListener("play", onPlay);
         video.removeEventListener("playing", onPlaying);
         video.removeEventListener("pause", onPause);
         video.removeEventListener("ended", onEnded);
         video.removeEventListener("emptied", onEmptied);
+        video.removeEventListener("loadedmetadata", onLoadedMetadata);
+        video.removeEventListener("durationchange", onDurationChange);
+        video.removeEventListener("ratechange", onRateChange);
       }
     });
 
@@ -243,6 +343,91 @@
       if (controllerManager.activeVideo === video) {
         controllerManager.removeActiveController();
       }
+    }
+  }
+
+  function prepareActiveVideo(video) {
+    const nextVideoId = videoIdentity(video);
+    const isNewActiveVideo = controllerManager.activeVideo !== video || currentVideoId !== nextVideoId;
+
+    currentVideoId = nextVideoId;
+
+    if (!isNewActiveVideo) return;
+
+    defaultSpeed = configuredDefaultSpeed();
+    activeVideoSpeed = defaultSpeed;
+    resetVideoSpeed(video, "active-video-switch");
+  }
+
+  function ensureFreshVideoState(video, reason) {
+    const managed = managedVideos.get(video);
+    if (!managed) return;
+
+    const nextVideoId = videoIdentity(video);
+    const nextSrc = videoSource(video);
+    if (managed.videoId === nextVideoId && managed.src === nextSrc) return;
+
+    managed.videoId = nextVideoId;
+    managed.src = nextSrc;
+    resetVideoSpeed(video, reason);
+
+    if (controllerManager.activeVideo === video) {
+      currentVideoId = nextVideoId;
+      controllerManager.activeController?.resetForVideo(defaultSpeed);
+      controllerManager.activeController?.setAi(isAiEnabled());
+    }
+  }
+
+  function resetVideoSpeed(video, reason) {
+    const managed = managedVideos.get(video);
+    const speed = configuredDefaultSpeed();
+
+    defaultSpeed = speed;
+    if (controllerManager.activeVideo === video || !controllerManager.activeVideo) {
+      activeVideoSpeed = speed;
+      currentVideoId = videoIdentity(video);
+    }
+
+    if (managed) {
+      managed.resetting = true;
+      managed.lastResetAt = performance.now();
+    }
+
+    video.playbackRate = speed;
+    video.defaultPlaybackRate = speed;
+
+    if (managed) {
+      window.setTimeout(() => {
+        managed.resetting = false;
+      }, 0);
+    }
+  }
+
+  function videoIdentity(video) {
+    const youtubeId = youtubeVideoId();
+    if (youtubeId) return `youtube:${youtubeId}`;
+
+    const src = videoSource(video);
+    if (src) return `src:${src}`;
+
+    const duration = Number.isFinite(video.duration) ? video.duration.toFixed(3) : "unknown";
+    const rect = video.getBoundingClientRect();
+    return `element:${duration}:${Math.round(rect.width)}x${Math.round(rect.height)}`;
+  }
+
+  function videoSource(video) {
+    return video.currentSrc || video.src || video.querySelector("source")?.src || "";
+  }
+
+  function youtubeVideoId() {
+    if (!/(\.|^)youtube\.com$|(\.|^)youtu\.be$/.test(location.hostname)) return "";
+
+    try {
+      const url = new URL(location.href);
+      if (url.hostname.includes("youtu.be")) return url.pathname.replace(/^\/+/, "").split("/")[0] || "";
+      return url.searchParams.get("v") || "";
+    } catch {
+      return "";
     }
   }
 
@@ -296,12 +481,14 @@
 
   function createController(video) {
     let activeVideo = video;
-    let currentSpeed = preferredSpeed();
+    let currentSpeed = activeVideoSpeed;
     let aiEnabled = false;
     let audioContext = null;
     let analyser = null;
     let source = null;
     let rafId = 0;
+    let aiStartTimer = 0;
+    let audioAnalysisUnavailable = false;
     let silenceStartedAt = 0;
     let lastAnalyticsAt = performance.now();
     let dragState = null;
@@ -343,7 +530,7 @@
       activeVideo = nextVideo;
       ui.dataset.dragged = "false";
       bindActiveVideo();
-      syncFromVideo();
+      resetForVideo(activeVideoSpeed);
       placeNearVideo();
     }
 
@@ -440,21 +627,12 @@
     async function applySpeed(speed, persist) {
       const normalized = clampSpeed(speed);
       currentSpeed = normalized;
+      activeVideoSpeed = normalized;
       activeVideo.playbackRate = normalized;
       speedEl.textContent = `${formatSpeed(normalized)}x`;
       overlayEl.textContent = `${formatSpeed(normalized)}x`;
       showOverlay();
       recordTimeSaved();
-
-      if (persist) {
-        await saveSiteSetting({ preferredSpeed: normalized });
-      }
-    }
-
-    function clampSpeed(speed) {
-      const value = Number(speed);
-      if (!Number.isFinite(value)) return 1;
-      return Math.min(16, Math.max(0.25, value));
     }
 
     function formatSpeed(speed) {
@@ -472,6 +650,7 @@
     function syncFromVideo() {
       if (Math.abs(activeVideo.playbackRate - currentSpeed) < 0.01) return;
       currentSpeed = activeVideo.playbackRate;
+      if (!aiEnabled) activeVideoSpeed = currentSpeed;
       speedEl.textContent = `${formatSpeed(currentSpeed)}x`;
       overlayEl.textContent = `${formatSpeed(currentSpeed)}x`;
     }
@@ -484,7 +663,7 @@
       if (aiEnabled) startAiLoop();
       else {
         stopAiLoop();
-        applySpeed(preferredSpeed(), false);
+        applySpeed(activeVideoSpeed || defaultSpeed, false);
       }
 
       if (persist) await saveSiteSetting({ aiMode: aiEnabled });
@@ -492,19 +671,30 @@
 
     function startAiLoop() {
       if (!aiEnabled || activeVideo.paused || rafId) return;
-
-      try {
-        ensureAudioAnalyzer();
-      } catch (error) {
-        console.warn("[SmartSpeed AI] Audio analysis unavailable", error);
+      const managed = managedVideos.get(activeVideo);
+      const resetAge = managed ? performance.now() - managed.lastResetAt : AI_RESET_GRACE_MS;
+      if (resetAge < AI_RESET_GRACE_MS) {
+        clearTimeout(aiStartTimer);
+        aiStartTimer = window.setTimeout(startAiLoop, AI_RESET_GRACE_MS - resetAge);
         return;
       }
 
-      rafId = requestAnimationFrame(analyzeAudio);
+      if (!audioAnalysisUnavailable) {
+        try {
+          ensureAudioAnalyzer();
+        } catch {
+          resetAudioAnalyzer();
+          audioAnalysisUnavailable = true;
+        }
+      }
+
+      rafId = requestAnimationFrame(audioAnalysisUnavailable ? analyzePlaybackFallback : analyzeAudio);
     }
 
     function stopAiLoop() {
       if (rafId) cancelAnimationFrame(rafId);
+      clearTimeout(aiStartTimer);
+      aiStartTimer = 0;
       rafId = 0;
       silenceStartedAt = 0;
     }
@@ -512,7 +702,11 @@
     function ensureAudioAnalyzer() {
       if (analyser) return;
 
-      audioContext = new AudioContext();
+      const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextConstructor) throw new Error("AudioContext is not available");
+
+      audioContext = new AudioContextConstructor();
+      audioContext.resume?.().catch?.(() => {});
       analyser = audioContext.createAnalyser();
       analyser.fftSize = 512;
       analyser.smoothingTimeConstant = 0.82;
@@ -542,6 +736,25 @@
       rafId = requestAnimationFrame(analyzeAudio);
     }
 
+    function analyzePlaybackFallback(now) {
+      if (!aiEnabled || activeVideo.paused) {
+        rafId = 0;
+        return;
+      }
+
+      const target = smartFallbackSpeed(now);
+      if (Math.abs(activeVideo.playbackRate - target) > 0.05) {
+        activeVideo.playbackRate = target;
+        currentSpeed = target;
+        speedEl.textContent = `${formatSpeed(target)}x`;
+        overlayEl.textContent = `AI ${formatSpeed(target)}x`;
+        showOverlay();
+      }
+
+      recordTimeSaved();
+      rafId = requestAnimationFrame(analyzePlaybackFallback);
+    }
+
     function readAudioLevel() {
       const data = new Uint8Array(analyser.frequencyBinCount);
       analyser.getByteFrequencyData(data);
@@ -551,7 +764,7 @@
     }
 
     function smartTargetSpeed(level, now) {
-      const base = preferredSpeed();
+      const base = Math.max(DEFAULT_SPEED, activeVideoSpeed || defaultSpeed);
       const silenceBoost = settings.studyMode ? 3 : 2.5;
       const movieCap = settings.movieMode ? Math.min(base, 1.25) : base;
 
@@ -564,6 +777,15 @@
       return movieCap;
     }
 
+    function smartFallbackSpeed(now) {
+      const base = Math.max(DEFAULT_SPEED, activeVideoSpeed || defaultSpeed);
+      if (settings.movieMode) return Math.min(base, 1.25);
+      if (!settings.studyMode) return base;
+
+      silenceStartedAt ||= now;
+      return now - silenceStartedAt >= SILENCE_MS ? Math.max(base, 1.5) : base;
+    }
+
     function recordTimeSaved() {
       const now = performance.now();
       if (activeVideo.paused || now - lastAnalyticsAt < ANALYTICS_INTERVAL_MS) return;
@@ -573,11 +795,11 @@
       lastAnalyticsAt = now;
 
       if (saved > 0.5) {
-        chrome.runtime.sendMessage({
+        sendRuntimeMessage({
           type: "SMARTSPEED_ANALYTICS_TICK",
           host,
           secondsSaved: saved
-        }).catch(() => {});
+        });
       }
     }
 
@@ -592,6 +814,18 @@
       source = null;
       analyser = null;
       audioContext = null;
+      audioAnalysisUnavailable = false;
+    }
+
+    function resetForVideo(speed = DEFAULT_SPEED) {
+      const normalized = clampSpeed(speed);
+      stopAiLoop();
+      currentSpeed = normalized;
+      activeVideoSpeed = normalized;
+      activeVideo.playbackRate = normalized;
+      activeVideo.defaultPlaybackRate = normalized;
+      speedEl.textContent = `${formatSpeed(normalized)}x`;
+      overlayEl.textContent = `${formatSpeed(normalized)}x`;
     }
 
     function destroy() {
@@ -608,6 +842,7 @@
       replaceVideo,
       placeNearVideo,
       applySpeed,
+      resetForVideo,
       setAi,
       destroy,
       destroyed: false,
@@ -641,6 +876,9 @@
 
   function cleanupAll() {
     controllerManager.cleanup();
+    activeVideoSpeed = DEFAULT_SPEED;
+    defaultSpeed = DEFAULT_SPEED;
+    currentVideoId = "";
   }
 
   function bindKeyboardShortcuts() {
