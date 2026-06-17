@@ -14,7 +14,7 @@ SmartSpeed AI is a Manifest V3 Chrome extension that adds a floating speed contr
 
 ## Load Unpacked
 
-1. Open Chrome and go to `chrome://extensions`.
+1. Open your browser(chrome,edge,etc.)  for eg- Chrome and go to `chrome://extensions`.
 2. Enable `Developer mode`.
 3. Click `Load unpacked`.
 4. Select this folder: `speed controller ext`.
@@ -27,12 +27,15 @@ SmartSpeed AI is a Manifest V3 Chrome extension that adds a floating speed contr
 - The extension stores only preferences and aggregate time-saved analytics by hostname.
 
 ## Future Improvements
-
 AI scene detection
 Subtitle synchronization
 Cloud sync
 Advanced analytics
 Firefox support
+Not taker for student
+Ai genrated summary 
+ads speed increase upto 50x 
+and more...
 
 ## License
 
