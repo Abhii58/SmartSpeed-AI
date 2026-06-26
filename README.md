@@ -32,8 +32,8 @@ SmartSpeed AI is a Manifest V3 Chrome extension that adds a floating speed contr
 - Firefox support
 - Not taker for student
 - Ai genrated summary 
-- ads speed increase upto 50x 
-and more...
+- speed increase upto 50x 
+- and more features...
 
 ## License
 
